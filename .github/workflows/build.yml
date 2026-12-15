@@ -113,6 +113,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: bundle-${{ matrix.os }}
+      # Builds of main fill the draft release of the current version. Once that
+      # release is published it is final (tauri-action refuses to touch it), so
+      # later builds only upload workflow artifacts until the version is bumped.
+      - name: pick release tag
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' crates/timewise-app/tauri.conf.json | head -n1)
+          tag="timewise-v$version"
+          if [ "$GITHUB_REF" != refs/heads/main ] || [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            tag=""
+          elif [ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+            echo "::notice::$tag is already published; bump the version for a new release"
+            tag=""
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -120,9 +138,8 @@ jobs:
           projectPath: crates/timewise-app
           tauriScript: npx --yes @tauri-apps/cli@2
           args: ${{ matrix.args }}
-          # Builds of main update the draft release; PRs and branches only build.
-          tagName: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'timewise-v__VERSION__' || '' }}
+          tagName: ${{ steps.release.outputs.tag }}
           releaseName: "TimeWise v__VERSION__"
           releaseDraft: true
-          prerelease: true
+          prerelease: false
           uploadWorkflowArtifacts: true
