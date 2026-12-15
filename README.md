@@ -16,7 +16,7 @@ One app, two roles — chosen per OS user account on first launch:
 | **Worker** | Each child's computer/account | Tracks the active window, buffers locally, syncs to master(s) every 60 s, shows gentle nudges |
 
 ```
-Child's Mac/PC                    Parent's Mac
+Child's Mac/PC/Linux              Parent's Mac
 ┌────────────────────┐            ┌─────────────────────────┐
 │ Window tracker (2s)│            │ REST API (LAN :47820)   │
 │ Idle pause (5 min) │   HTTP/    │ SQLite                  │
@@ -60,9 +60,36 @@ Download `TimeWise.app` from [Releases](https://github.com/CooperWaNg-py/TimeWis
 
 Build from source (below) or grab the CI-built installer from Actions/Releases. Windows support compiles clean; runtime testing is in progress.
 
+### Linux
+
+Grab the `.deb` (Debian, Ubuntu, Mint, Pop!_OS), `.rpm` (Fedora, openSUSE, RHEL) or `.AppImage` (anything else, e.g. Arch) from Releases, or build from source below. The setup steps match macOS.
+
+Window tracking works on X11 and on the major Wayland desktops:
+
+| Desktop | Notes |
+|---|---|
+| Any X11 session (Xfce, Cinnamon, MATE, i3, …) | Works out of the box |
+| KDE Plasma 5/6 (Wayland) | Works out of the box (TimeWise loads a small KWin script) |
+| GNOME (Wayland) | TimeWise installs a tiny GNOME Shell extension on first run; **log out and back in once** to activate it |
+| Sway, Hyprland, niri, labwc, Wayfire, river | Works out of the box (wlr-foreign-toplevel protocol) |
+
+- **Tray icon** needs `libayatana-appindicator` (installed with the package when available). On GNOME the icon only shows with the AppIndicator extension (preinstalled on Ubuntu); without a visible tray, closing the window minimizes it instead, and tracking keeps running.
+- **Firewall**: the parent's computer must accept TCP port 47820 and mDNS (UDP 5353) from the home network, e.g. `sudo ufw allow 47820/tcp` or `sudo firewall-cmd --permanent --add-port=47820/tcp --add-service=mdns && sudo firewall-cmd --reload`.
+
 ## Build from source
 
-Prerequisites: [Rust](https://rustup.rs) (stable), macOS: Xcode CLT · Windows: VS Build Tools + WebView2.
+Prerequisites: [Rust](https://rustup.rs) (stable), macOS: Xcode CLT · Windows: VS Build Tools + WebView2 · Linux: WebKitGTK 4.1 and friends:
+
+```bash
+# Debian / Ubuntu (22.04+)
+sudo apt install build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+# Fedora
+sudo dnf install gcc webkit2gtk4.1-devel libayatana-appindicator-gtk3-devel librsvg2-devel
+# Arch
+sudo pacman -S --needed base-devel webkit2gtk-4.1 libayatana-appindicator librsvg
+# openSUSE
+sudo zypper install gcc webkit2gtk3-devel libappindicator3-1 librsvg-devel
+```
 
 ```bash
 git clone https://github.com/CooperWaNg-py/TimeWise.git
@@ -72,6 +99,9 @@ cargo build -p timewise-app     # debug binary at target/debug/timewise-app
 
 # macOS .app bundle (output: target/release/bundle/macos/TimeWise.app)
 cd crates/timewise-app && npx @tauri-apps/cli@2 build --bundles app
+
+# Linux packages (output: target/release/bundle/{deb,rpm,appimage}/)
+cd crates/timewise-app && npx @tauri-apps/cli@2 build --bundles deb,rpm,appimage
 ```
 
 Run two roles on one machine for testing with separate data dirs:
@@ -83,7 +113,7 @@ TIMEWISE_HOME=/tmp/tw-worker ./target/debug/timewise-app   # pick Worker
 
 ## Tech
 
-Rust · Tauri 2 · axum · rusqlite (SQLite) · reqwest · mdns-sd · Chart.js (vendored, no CDN). Workspace: `crates/timewise-core` (models, categorizer, stores) + `crates/timewise-app` (worker runtime, master server, Tauri shell, dashboard UI). CI builds and tests on macOS and Windows.
+Rust · Tauri 2 · axum · rusqlite (SQLite) · reqwest · mdns-sd · Chart.js (vendored, no CDN). Workspace: `crates/timewise-core` (models, categorizer, stores) + `crates/timewise-app` (worker runtime, master server, Tauri shell, dashboard UI). CI builds and tests on macOS, Windows and Linux (Ubuntu 22.04, so packages run on any distro with glibc 2.35+).
 
 ## Design principles
 
@@ -94,7 +124,7 @@ Rust · Tauri 2 · axum · rusqlite (SQLite) · reqwest · mdns-sd · Chart.js (
 
 ## Status
 
-Working MVP in active home use (macOS). Windows cross-compiles and passes CI; runtime validation ongoing. Roadmap: mobile tracking, browser-extension URL classification, printable weekly report card. See `product_requirement.md` for the full PRD.
+Working MVP in active home use (macOS). Linux runs on X11, KDE Plasma, GNOME and wlroots-based Wayland desktops. Windows cross-compiles and passes CI; runtime validation ongoing. Roadmap: mobile tracking, browser-extension URL classification, printable weekly report card. See `product_requirement.md` for the full PRD.
 
 ## License
 

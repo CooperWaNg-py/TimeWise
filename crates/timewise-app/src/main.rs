@@ -14,7 +14,7 @@ use tauri_plugin_notification::NotificationExt;
 use timewise_app::config::{Config, MasterRegistration, Role};
 use timewise_app::master_server::{self, AppState};
 use timewise_app::notify::Notifier;
-use timewise_app::tracker::ActiveWinPosRs;
+use timewise_app::tracker::SystemWindow;
 use timewise_app::worker_runtime::{self, WorkerRuntime};
 use timewise_core::model::RegisterRequest;
 use timewise_core::store::master as master_store;
@@ -135,13 +135,40 @@ fn enable_autostart() {
         // login-item path (false) requires an .app bundle and silently fails.
         #[cfg(target_os = "macos")]
         let auto = auto_launch::AutoLaunch::new("TimeWise", &exe.to_string_lossy(), true, &[] as &[&str]);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         let auto = auto_launch::AutoLaunch::new("TimeWise", &exe.to_string_lossy(), &[] as &[&str]);
+        #[cfg(target_os = "linux")]
+        let auto = {
+            // auto-launch creates only the last component of ~/.config/autostart.
+            if let Some(base) = directories::BaseDirs::new() {
+                let _ = std::fs::create_dir_all(base.home_dir().join(".config/autostart"));
+            }
+            auto_launch::AutoLaunch::new("TimeWise", &linux_autostart_exec(exe), &[] as &[&str])
+        };
         match auto.enable() {
             Ok(()) => println!("[timewise] autostart enabled"),
             Err(e) => eprintln!("[timewise] autostart registration failed: {e}"),
         }
     }
+}
+
+/// Exec= value for the XDG autostart entry (auto-launch writes it verbatim).
+/// An AppImage runs from a temporary mount, so autostart must point at the
+/// image file itself; paths are quoted per the Desktop Entry spec.
+#[cfg(target_os = "linux")]
+fn linux_autostart_exec(exe: PathBuf) -> String {
+    let path = std::env::var_os("APPIMAGE").map(PathBuf::from).unwrap_or(exe);
+    let mut quoted = String::from("\"");
+    for c in path.to_string_lossy().chars() {
+        match c {
+            '"' | '`' | '$' | '\\' => quoted.push_str("\\\\"),
+            '%' => quoted.push('%'),
+            _ => {}
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn start_worker(app: &AppHandle, shared: &Shared, cfg: Config) {
@@ -177,7 +204,12 @@ fn start_worker(app: &AppHandle, shared: &Shared, cfg: Config) {
     }
     let (tx, rx) = tokio::sync::watch::channel(false);
     *shared.worker_shutdown.lock() = Some(tx);
-    let rt = WorkerRuntime::new(cfg, conn, ActiveWinPosRs, TauriNotifier(app.clone()));
+    let source = SystemWindow::detect();
+    let mut notifier = TauriNotifier(app.clone());
+    if let Some(notice) = source.setup_notice() {
+        notifier.notify("Finish setting up TimeWise", notice);
+    }
+    let rt = WorkerRuntime::new(cfg, conn, source, notifier);
     tauri::async_runtime::spawn(rt.run(rx));
     println!("[timewise] worker runtime started");
 }
@@ -187,6 +219,14 @@ fn machine_hostname() -> String {
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
         .filter(|h| !h.is_empty())
+        // Linux: HOSTNAME is a shell variable, not exported to GUI apps, and
+        // minimal distros (e.g. Arch) ship no `hostname` binary.
+        .or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty())
+        })
         .unwrap_or_else(|| {
             // GUI apps on macOS often lack HOSTNAME in their environment.
             std::process::Command::new("hostname")
@@ -317,41 +357,74 @@ async fn pair_master(app: AppHandle, state: State<'_, Shared>, base_url: String)
     Ok(format!("registered: {:?}", resp.status))
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// (create a tray icon, the icon is actually visible). Linux needs
+/// libappindicator and a StatusNotifier host; see `linux::tray_support`.
+fn tray_support() -> (bool, bool) {
+    #[cfg(target_os = "linux")]
+    {
+        let t = timewise_app::linux::tray_support();
+        (t.can_create, t.visible)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (true, true)
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    timewise_app::linux::apply_webkit_workarounds();
     let dir = Config::dir();
     let shared = Shared { dir: dir.clone(), worker_shutdown: Mutex::new(None) };
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // A second launch (app menu while autostarted) would double-track and
+    // fight over the master port: focus the running instance instead.
+    // TIMEWISE_HOME runs (master + worker side by side) stay independent.
+    if std::env::var_os("TIMEWISE_HOME").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            show_main_window(app);
+        }));
+    }
+    builder
         .plugin(tauri_plugin_notification::init())
         .manage(shared)
         .invoke_handler(tauri::generate_handler![get_state, set_role, discover, pair_master, set_track_self, get_my_usage])
         .setup(|app| {
-            // System tray: the app minimizes to the tray instead of quitting.
-            let show_item = MenuItemBuilder::with_id("show", "Show TimeWise").build(app)?;
-            let quit_item = MenuItemBuilder::with_id("quit", "Quit TimeWise").build(app)?;
-            let menu = MenuBuilder::new(app).items(&[&show_item, &quit_item]).build()?;
-            let mut tray = TrayIconBuilder::new().menu(&menu).tooltip("TimeWise");
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            tray.on_menu_event(|app, event| match event.id().as_ref() {
-                "show" => {
-                    if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.show();
-                        let _ = w.set_focus();
-                    }
+            let (tray_can_create, tray_visible) = tray_support();
+            if tray_can_create {
+                // System tray: the app minimizes to the tray instead of quitting.
+                let show_item = MenuItemBuilder::with_id("show", "Show TimeWise").build(app)?;
+                let quit_item = MenuItemBuilder::with_id("quit", "Quit TimeWise").build(app)?;
+                let menu = MenuBuilder::new(app).items(&[&show_item, &quit_item]).build()?;
+                let mut tray = TrayIconBuilder::new().menu(&menu).tooltip("TimeWise");
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
                 }
-                "quit" => app.exit(0),
-                _ => {}
-            })
-            .build(app)?;
+                tray.on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => show_main_window(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .build(app)?;
+            }
 
             // Close button hides to tray; real quit lives in the tray menu.
+            // Without a visible tray a hidden window could not be reopened,
+            // so minimize instead (tracking keeps running either way).
             if let Some(window) = app.get_webview_window("main") {
                 let w = window.clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let _ = w.hide();
+                        let _ = if tray_visible { w.hide() } else { w.minimize() };
                     }
                 });
             }

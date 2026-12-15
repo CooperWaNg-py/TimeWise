@@ -3,6 +3,8 @@
 
 pub mod config;
 pub mod idle;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod master_server;
 pub mod mdns_announcer;
 pub mod notify;

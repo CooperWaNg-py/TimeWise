@@ -25,8 +25,17 @@ axum = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+# Window + idle detection on Wayland compositors and GNOME/KDE (D-Bus), and
+# X11 idle via XScreenSaver. All loaded at runtime: no extra build-time libs.
+zbus = "5"
+x11-dl = "2.21"
+libloading = "0.8"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemInformation"] }

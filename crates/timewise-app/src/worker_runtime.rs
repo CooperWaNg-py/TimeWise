@@ -34,7 +34,7 @@ fn local_tz_offset_s() -> i32 {
 
 impl<S: WindowSource, N: Notifier> WorkerRuntime<S, N, SystemIdle> {
     pub fn new(config: Config, conn: Connection, source: S, notifier: N) -> Self {
-        Self::with_idle(config, conn, source, notifier, SystemIdle)
+        Self::with_idle(config, conn, source, notifier, SystemIdle::detect())
     }
 }
 

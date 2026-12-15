@@ -23,6 +23,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "icon": ["icons/icon.png", "icons/icon.ico"]
+    "category": "Utility",
+    "shortDescription": "Privacy-first screen time tracker for families",
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "linux": {
+      "deb": { "recommends": ["libayatana-appindicator3-1"] },
+      "rpm": { "recommends": ["libayatana-appindicator-gtk3"] }
+    }
   }
 }

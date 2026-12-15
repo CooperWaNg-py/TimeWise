@@ -19,6 +19,13 @@ pub trait IdleSource: Send {
 pub struct SystemIdle;
 
 #[cfg(target_os = "macos")]
+impl SystemIdle {
+    pub fn detect() -> Self {
+        SystemIdle
+    }
+}
+
+#[cfg(target_os = "macos")]
 mod ffi {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -40,6 +47,13 @@ impl IdleSource for SystemIdle {
 pub struct SystemIdle;
 
 #[cfg(target_os = "windows")]
+impl SystemIdle {
+    pub fn detect() -> Self {
+        SystemIdle
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl IdleSource for SystemIdle {
     fn idle_seconds(&mut self) -> f64 {
         use windows::Win32::System::SystemInformation::GetTickCount;
@@ -54,12 +68,38 @@ impl IdleSource for SystemIdle {
     }
 }
 
+// ---- Linux: per-session backend (X11, Wayland, GNOME; see crate::linux) ----
+
+#[cfg(target_os = "linux")]
+pub struct SystemIdle(crate::linux::Idle);
+
+#[cfg(target_os = "linux")]
+impl SystemIdle {
+    pub fn detect() -> Self {
+        SystemIdle(crate::linux::Idle::detect())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl IdleSource for SystemIdle {
+    fn idle_seconds(&mut self) -> f64 {
+        self.0.idle_seconds()
+    }
+}
+
 // ---- Other platforms: unknown, always active ----
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub struct SystemIdle;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+impl SystemIdle {
+    pub fn detect() -> Self {
+        SystemIdle
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl IdleSource for SystemIdle {
     fn idle_seconds(&mut self) -> f64 {
         0.0
@@ -67,7 +107,8 @@ impl IdleSource for SystemIdle {
 }
 
 /// App names that must never be recorded (the tracker must not record itself).
-pub const SELF_APP_NAMES: [&str; 3] = ["timewise-app", "TimeWise", "timewise"];
+/// "com.timewise.app" is the Wayland app_id (the bundle identifier).
+pub const SELF_APP_NAMES: [&str; 4] = ["timewise-app", "TimeWise", "timewise", "com.timewise.app"];
 
 pub fn is_self_app(app_name: &str) -> bool {
     SELF_APP_NAMES.iter().any(|s| app_name.eq_ignore_ascii_case(s))
@@ -110,6 +151,7 @@ mod tests {
         assert!(gated_window(win("timewise-app"), 0.0, 300).is_none());
         assert!(gated_window(win("TimeWise"), 0.0, 300).is_none());
         assert!(gated_window(win("TIMEWISE-APP"), 0.0, 300).is_none());
+        assert!(gated_window(win("com.timewise.app"), 0.0, 300).is_none());
         assert!(gated_window(win("Roblox"), 0.0, 300).is_some());
     }
 }

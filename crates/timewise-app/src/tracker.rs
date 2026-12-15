@@ -1,7 +1,8 @@
 //! Active-window tracking (application-design §7.1).
 //!
 //! `Tracker` is a pure state machine fed by a `WindowSource`; the real source
-//! uses `active-win-pos-rs` (macOS Accessibility API / Win32 foreground window).
+//! uses `active-win-pos-rs` (macOS Accessibility API / Win32 foreground window)
+//! and per-session backends on Linux (`crate::linux`).
 
 use rusqlite::Connection;
 use timewise_core::store::worker as store;
@@ -18,14 +19,50 @@ pub trait WindowSource: Send {
     fn active_window(&mut self) -> Option<ActiveWindow>;
 }
 
-/// Production source: polls the OS via active-win-pos-rs.
-pub struct ActiveWinPosRs;
+/// Production source for the current OS.
+#[cfg(not(target_os = "linux"))]
+pub struct SystemWindow;
 
-impl WindowSource for ActiveWinPosRs {
+#[cfg(not(target_os = "linux"))]
+impl SystemWindow {
+    pub fn detect() -> Self {
+        SystemWindow
+    }
+
+    pub fn setup_notice(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl WindowSource for SystemWindow {
     fn active_window(&mut self) -> Option<ActiveWindow> {
         active_win_pos_rs::get_active_window()
             .ok()
             .map(|w| ActiveWindow { app_name: w.app_name, title: w.title })
+    }
+}
+
+/// Production source for the current OS.
+#[cfg(target_os = "linux")]
+pub struct SystemWindow(crate::linux::WindowTracker);
+
+#[cfg(target_os = "linux")]
+impl SystemWindow {
+    pub fn detect() -> Self {
+        SystemWindow(crate::linux::WindowTracker::detect())
+    }
+
+    /// One-time action the user must take before tracking works, if any.
+    pub fn setup_notice(&self) -> Option<&'static str> {
+        self.0.setup_notice()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WindowSource for SystemWindow {
+    fn active_window(&mut self) -> Option<ActiveWindow> {
+        self.0.active_window()
     }
 }
 
