@@ -30,7 +30,7 @@ Child's Mac/PC/Linux              Parent's Mac
 
 - **Passive tracking** — app + window title, session-based, categorized automatically (Games, Educational, Entertainment, Social Media, Productivity, Browsers, Other) with parent overrides
 - **Parent dashboard** — per-child totals (day/week), per-app breakdown, time-of-day distribution, live online/offline status, points
-- **Child status screen** — kids see their own day, goal progress, and points
+- **Child status screen** — kids see their own day, goal progress, points, and a live countdown to their next break
 - **Goals & points** — daily/weekly goals per child; points awarded only for completed days/weeks with actual usage
 - **Gentle nudges** — positively-framed, non-blocking notifications at 90/100/110% of goal, plus stretch-break prompts after 40 min of continuous use
 - **Break reminders** — parents set "remind after N minutes" per child; the child is reminded at N, N+10 and N+15 minutes of continuous use, and if they keep going the parent's computer gets a notification (also listed on the dashboard). A 5-minute break resets the count

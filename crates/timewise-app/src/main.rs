@@ -7,13 +7,15 @@
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 use timewise_app::config::{Config, MasterRegistration, Role};
 use timewise_app::master_server::{self, AppState};
-use timewise_app::notify::Notifier;
+use timewise_app::notify::{Notifier, SessionStatus};
 use timewise_app::tracker::SystemWindow;
 use timewise_app::worker_runtime::{self, WorkerRuntime};
 use timewise_core::model::RegisterRequest;
@@ -22,6 +24,11 @@ use timewise_core::store::master as master_store;
 struct Shared {
     dir: PathBuf,
     worker_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// Session state of the running worker runtime (child's screen).
+    session: Mutex<Arc<Mutex<SessionStatus>>>,
+    /// False when the desktop has no working notification service, so
+    /// reminders cannot pop up (checked at startup; Linux only).
+    notifications_ok: Arc<AtomicBool>,
 }
 
 #[derive(Serialize, Clone)]
@@ -32,9 +39,11 @@ struct UiState {
     masters: Vec<MasterRegistration>,
     track_self: bool,
     idle_threshold_s: u64,
+    notifications_ok: bool,
 }
 
 fn show_notification(app: &AppHandle, title: &str, body: &str) {
+    println!("[timewise] notification: {title} - {body}");
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         eprintln!("[timewise] notification failed: {e}");
     }
@@ -69,7 +78,7 @@ fn start_master(app: &AppHandle, shared: &Shared, cfg: Config) {
         };
         // Reminder escalations from children pop up on the parent's computer.
         let state = AppState::new(conn, local_tz_offset_s(), cfg.break_prompt_after_min)
-            .with_parent_notifier(std::sync::Arc::new(move |title: &str, body: &str| {
+            .with_parent_notifier(Arc::new(move |title: &str, body: &str| {
                 show_notification(&handle, title, body)
             }));
         let app = master_server::router(state.clone());
@@ -219,6 +228,7 @@ fn start_worker(app: &AppHandle, shared: &Shared, cfg: Config) {
         notifier.notify("Finish setting up TimeWise", notice);
     }
     let rt = WorkerRuntime::new(cfg, conn, source, notifier);
+    *shared.session.lock() = rt.status.clone();
     tauri::async_runtime::spawn(rt.run(rx));
     println!("[timewise] worker runtime started");
 }
@@ -254,6 +264,12 @@ fn os_username() -> String {
         .unwrap_or_else(|_| "unknown".into())
 }
 
+/// Child's screen: the current continuous-use session and the next break.
+#[tauri::command]
+fn get_session_status(state: State<Shared>) -> SessionStatus {
+    state.session.lock().lock().clone()
+}
+
 #[tauri::command]
 fn get_state(state: State<Shared>) -> UiState {
     let cfg = Config::load_from(&state.dir).unwrap_or_else(|_| Config::new_first_run());
@@ -267,6 +283,7 @@ fn get_state(state: State<Shared>) -> UiState {
         masters: cfg.masters,
         track_self: cfg.track_self,
         idle_threshold_s: cfg.idle_threshold_s,
+        notifications_ok: state.notifications_ok.load(Ordering::Relaxed),
     }
 }
 
@@ -392,7 +409,17 @@ fn main() {
     #[cfg(target_os = "linux")]
     timewise_app::linux::apply_webkit_workarounds();
     let dir = Config::dir();
-    let shared = Shared { dir: dir.clone(), worker_shutdown: Mutex::new(None) };
+    let shared = Shared {
+        dir: dir.clone(),
+        worker_shutdown: Mutex::new(None),
+        session: Mutex::default(),
+        notifications_ok: Arc::new(AtomicBool::new(true)),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let ok = shared.notifications_ok.clone();
+        std::thread::spawn(move || ok.store(timewise_app::linux::notifications_available(), Ordering::Relaxed));
+    }
     let mut builder = tauri::Builder::default();
     // A second launch (app menu while autostarted) would double-track and
     // fight over the master port: focus the running instance instead.
@@ -405,7 +432,15 @@ fn main() {
     builder
         .plugin(tauri_plugin_notification::init())
         .manage(shared)
-        .invoke_handler(tauri::generate_handler![get_state, set_role, discover, pair_master, set_track_self, get_my_usage])
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            set_role,
+            discover,
+            pair_master,
+            set_track_self,
+            get_my_usage,
+            get_session_status
+        ])
         .setup(|app| {
             let (tray_can_create, tray_visible) = tray_support();
             if tray_can_create {

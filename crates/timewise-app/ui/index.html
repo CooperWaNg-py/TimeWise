@@ -96,6 +96,14 @@
       <div class="row" style="justify-content:center; margin:6px 0"><span class="big" id="cs-points" style="font-size:22px">0</span><span class="muted">⭐ points</span></div>
       <div class="muted" id="cs-note" style="font-size:12px">Loading…</div>
     </div>
+    <div class="card" id="cs-session" style="text-align:center; padding:14px">
+      <h2 style="font-size:14px; margin-bottom:6px">This session</h2>
+      <div class="muted" id="cs-session-label" style="font-size:12px">&nbsp;</div>
+      <div class="big" id="cs-session-left" style="font-size:30px; font-variant-numeric:tabular-nums">–</div>
+      <div class="bar-outer" style="max-width:320px; margin:8px auto 4px"><div class="bar-inner" id="cs-session-bar" style="width:0%"></div></div>
+      <div class="muted" id="cs-session-detail" style="font-size:12px">&nbsp;</div>
+      <div class="error hidden notify-warning" style="margin-top:8px">Pop-up notifications aren't working on this computer, so break reminders only show here.</div>
+    </div>
     <div class="card" style="padding:14px">
       <h2 style="font-size:14px">My apps today</h2>
       <table id="cs-apps" style="font-size:13px"><thead><tr><th>App</th><th>Time</th></tr></thead><tbody></tbody></table>
@@ -104,6 +112,7 @@
 
   <!-- Master dashboard: overview (US-05, US-06) -->
   <section id="view-overview" class="hidden">
+    <div class="card error hidden notify-warning">Desktop notifications aren't working on this computer, so you won't get pop-ups when a child keeps going after reminders. Alerts still appear below. On KDE, logging out and back in usually fixes this.</div>
     <div id="alerts-card" class="card hidden">
       <h2>🔔 Kept going after reminders</h2>
       <div id="alerts-list"></div>
@@ -140,14 +149,11 @@
       <div class="row">
         <label>Daily (min) <input id="goal-daily" type="number" min="0" size="6" style="width:90px"></label>
         <label>Weekly (min) <input id="goal-weekly" type="number" min="0" size="6" style="width:90px"></label>
-        <button class="btn primary" id="btn-save-goal">Save goal</button>
-        <span id="goal-status" class="muted"></span>
       </div>
-      <h3>Break reminders</h3>
       <div class="row">
-        <label>Remind after (min) <input id="reminder-min" type="number" min="1" style="width:90px" placeholder="off"></label>
-        <button class="btn primary" id="btn-save-reminder">Save reminder</button>
-        <span id="reminder-status" class="muted"></span>
+        <label>Break reminder after (min) <input id="reminder-min" type="number" min="1" style="width:90px" placeholder="off"></label>
+        <button class="btn primary" id="btn-save-goal">Save</button>
+        <span id="goal-status" class="muted"></span>
       </div>
       <p class="muted">After this many minutes of continuous use the child gets a reminder, another 10 minutes later and a last one 5 minutes after that. If they keep going, you get notified here. A 5-minute break starts the count over. Leave empty for the default stretch-break prompt.</p>
     </div>

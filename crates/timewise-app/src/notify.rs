@@ -3,6 +3,7 @@
 //! parent. Pure state machines; the `Notifier` trait is implemented by the
 //! Tauri shell (Unit 3) with OS-native notifications.
 
+use serde::Serialize;
 use timewise_core::model::{GoalConfig, Thresholds};
 
 pub trait Notifier: Send {
@@ -90,6 +91,11 @@ impl Streak {
     pub fn elapsed(&self, now: i64) -> i64 {
         self.start.map(|s| (now - s).max(0)).unwrap_or(0)
     }
+
+    /// Start of the current streak, also during a short gap; None after a break.
+    pub fn start(&self) -> Option<i64> {
+        self.start
+    }
 }
 
 /// Suggests a stretch/eye-rest once per streak after `threshold_s` (BR10).
@@ -103,8 +109,13 @@ impl BreakPrompt {
         BreakPrompt { threshold_s, prompted_streak: None }
     }
 
+    /// When this streak's prompt is due; None once it was shown.
+    pub fn next_due(&self, streak_start: i64) -> Option<i64> {
+        (self.prompted_streak != Some(streak_start)).then_some(streak_start + self.threshold_s)
+    }
+
     pub fn check(&mut self, now: i64, streak_start: i64, notifier: &mut dyn Notifier) {
-        if self.prompted_streak != Some(streak_start) && now - streak_start >= self.threshold_s {
+        if self.next_due(streak_start).is_some_and(|due| now >= due) {
             notifier.notify(
                 "Time for a quick break?",
                 "You've been going for a while - stand up, stretch, rest your eyes!",
@@ -135,6 +146,21 @@ pub struct ReminderLadder {
 }
 
 impl ReminderLadder {
+    /// Reminders already shown in this streak.
+    pub fn sent(&self, streak_start: i64) -> usize {
+        if self.streak_start == Some(streak_start) { self.sent } else { 0 }
+    }
+
+    /// When the next reminder of this streak is due; None after the last one.
+    pub fn next_due(&self, streak_start: i64, interval_min: u32) -> Option<i64> {
+        // Follow-ups count from when the previous reminder actually fired.
+        match self.sent(streak_start) {
+            0 => Some(streak_start + interval_min as i64 * 60),
+            n if n <= REMINDER_FOLLOW_UPS_S.len() => Some(self.last_sent + REMINDER_FOLLOW_UPS_S[n - 1]),
+            _ => None,
+        }
+    }
+
     pub fn check(
         &mut self,
         now: i64,
@@ -145,38 +171,74 @@ impl ReminderLadder {
         if self.streak_start != Some(streak_start) {
             *self = ReminderLadder { streak_start: Some(streak_start), ..Default::default() };
         }
-        // Follow-ups count from when the previous reminder actually fired.
-        let due = match self.sent {
-            0 => streak_start + interval_min as i64 * 60,
-            n if n <= REMINDER_FOLLOW_UPS_S.len() => self.last_sent + REMINDER_FOLLOW_UPS_S[n - 1],
-            _ => return None,
-        };
+        let due = self.next_due(streak_start, interval_min)?;
         if now < due {
             return None;
         }
         self.sent += 1;
         self.last_sent = now;
-        let minutes = (now - streak_start) / 60;
+        let minutes = match (now - streak_start) / 60 {
+            1 => "1 minute".to_owned(),
+            n => format!("{n} minutes"),
+        };
         match self.sent {
             1 => notifier.notify(
                 "Time for a break",
-                &format!("You've been on the computer for {minutes} minutes. Let's take a break!"),
+                &format!("You've been on the computer for {minutes}. Let's take a break!"),
             ),
             2 => notifier.notify(
                 "Friendly reminder",
-                &format!("It's been {minutes} minutes now - time to wrap up and rest your eyes."),
+                &format!("It's been {minutes} now - time to wrap up and rest your eyes."),
             ),
             _ => {
                 notifier.notify(
                     "Last reminder",
                     &format!(
-                        "{minutes} minutes in a row. Please take a break now - your parent will see that you kept going."
+                        "{minutes} in a row. Please take a break now - your parent will see that you kept going."
                     ),
                 );
                 return Some(Escalation { continuous_s: now - streak_start });
             }
         }
         None
+    }
+}
+
+/// The current continuous-use session as shown on the child's screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SessionStatus {
+    /// Session start (UTC epoch s); None = no session running.
+    pub started_at: Option<i64>,
+    /// When the next break prompt is due; None once all prompts were shown.
+    pub break_due_at: Option<i64>,
+    /// Parent reminders shown so far in this session (0-3).
+    pub reminders_sent: usize,
+    /// The parent set a reminder interval (otherwise: default stretch prompt).
+    pub parent_reminders: bool,
+}
+
+impl SessionStatus {
+    pub fn current(
+        streak: &Streak,
+        breaks: &BreakPrompt,
+        reminders: &ReminderLadder,
+        reminder_min: Option<u32>,
+    ) -> Self {
+        let Some(start) = streak.start() else { return SessionStatus::default() };
+        match reminder_min {
+            Some(interval) => SessionStatus {
+                started_at: Some(start),
+                break_due_at: reminders.next_due(start, interval),
+                reminders_sent: reminders.sent(start),
+                parent_reminders: true,
+            },
+            None => SessionStatus {
+                started_at: Some(start),
+                break_due_at: breaks.next_due(start),
+                reminders_sent: 0,
+                parent_reminders: false,
+            },
+        }
     }
 }
 
@@ -315,6 +377,36 @@ mod tests {
         assert_eq!(spy.0.len(), 4);
         assert_eq!(spy.0[1].0, "Time for a break");
         assert_eq!(escalations, vec![t1 + 35 * 60]);
+    }
+
+    #[test]
+    fn session_status_counts_down_to_each_reminder() {
+        let (mut streak, breaks, mut ladder, mut spy) =
+            (Streak::default(), BreakPrompt::new(2400), ReminderLadder::default(), Spy::default());
+        assert_eq!(SessionStatus::current(&streak, &breaks, &ladder, Some(20)), SessionStatus::default());
+
+        let t0 = 1000;
+        let at = |now: i64, streak: &mut Streak, ladder: &mut ReminderLadder, spy: &mut Spy| {
+            let start = streak.tick(now, true).unwrap();
+            ladder.check(now, start, 20, spy);
+            SessionStatus::current(streak, &breaks, ladder, Some(20))
+        };
+        let s = at(t0, &mut streak, &mut ladder, &mut spy);
+        assert_eq!((s.started_at, s.break_due_at, s.reminders_sent), (Some(t0), Some(t0 + 1200), 0));
+        let s = at(t0 + 1200, &mut streak, &mut ladder, &mut spy); // first reminder
+        assert_eq!((s.break_due_at, s.reminders_sent), (Some(t0 + 1800), 1));
+        let s = at(t0 + 1800, &mut streak, &mut ladder, &mut spy);
+        assert_eq!((s.break_due_at, s.reminders_sent), (Some(t0 + 2100), 2));
+        let s = at(t0 + 2100, &mut streak, &mut ladder, &mut spy); // last one
+        assert_eq!((s.break_due_at, s.reminders_sent, s.parent_reminders), (None, 3, true));
+
+        // Without a parent interval the default stretch prompt is the target.
+        let s = SessionStatus::current(&streak, &breaks, &ladder, None);
+        assert_eq!((s.break_due_at, s.parent_reminders), (Some(t0 + 2400), false));
+
+        // A real break ends the session.
+        streak.tick(t0 + 2400, false);
+        assert_eq!(SessionStatus::current(&streak, &breaks, &ladder, Some(20)), SessionStatus::default());
     }
 
     #[test]

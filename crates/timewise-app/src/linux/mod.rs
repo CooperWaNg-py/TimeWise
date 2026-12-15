@@ -36,13 +36,37 @@ fn desktop_is(name: &str) -> bool {
 }
 
 /// Process-wide session-bus connection (None without a D-Bus session).
+/// Calls time out so a hung desktop service cannot stall tracking.
 fn session_bus() -> Option<&'static Connection> {
     static BUS: LazyLock<Option<Connection>> = LazyLock::new(|| {
-        Connection::session()
+        zbus::blocking::connection::Builder::session()
+            .map(|b| b.method_timeout(std::time::Duration::from_secs(5)))
+            .and_then(|b| b.build())
             .map_err(|e| eprintln!("[timewise] no D-Bus session bus: {e}"))
             .ok()
     });
     BUS.as_ref()
+}
+
+/// Whether a desktop notification server answers. Without one (e.g. after
+/// plasmashell was restarted by hand and did not reclaim the service) every
+/// notification is silently dropped, so callers surface this to the user.
+pub fn notifications_available() -> bool {
+    let Some(bus) = session_bus() else { return false };
+    // Activates the server if it is D-Bus activatable (dunst, mako, …).
+    match bus.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
+        "GetServerInformation",
+        &(),
+    ) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("[timewise] no desktop notification server, reminders cannot pop up: {e}");
+            false
+        }
+    }
 }
 
 fn name_has_owner(name: &str) -> bool {

@@ -6,7 +6,7 @@
 
 use crate::config::{Config, MasterRegistration};
 use crate::idle::{gated_window, IdleSource, SystemIdle};
-use crate::notify::{BreakPrompt, Notifier, ReminderLadder, Streak, WarningLadder};
+use crate::notify::{BreakPrompt, Notifier, ReminderLadder, SessionStatus, Streak, WarningLadder};
 use crate::sync::{run_cycle_with_backoff, ApiClient, MasterSync, ReqwestClient};
 use crate::tracker::{Tracker, WindowSource};
 use rusqlite::Connection;
@@ -23,6 +23,8 @@ pub struct WorkerRuntime<S: WindowSource, N: Notifier, I: IdleSource = SystemIdl
     pub notifier: N,
     pub idle: I,
     pub clients: Vec<(MasterRegistration, Arc<dyn ApiClient>)>,
+    /// Live session state for the child's screen, refreshed every tick.
+    pub status: Arc<parking_lot::Mutex<SessionStatus>>,
 }
 
 fn now_ts() -> i64 {
@@ -46,7 +48,15 @@ impl<S: WindowSource, N: Notifier, I: IdleSource> WorkerRuntime<S, N, I> {
             .iter()
             .map(|m| (m.clone(), Arc::new(ReqwestClient::new(&m.base_url)) as Arc<dyn ApiClient>))
             .collect();
-        WorkerRuntime { config, conn: std::sync::Arc::new(parking_lot::Mutex::new(conn)), source, notifier, idle, clients }
+        WorkerRuntime {
+            config,
+            conn: std::sync::Arc::new(parking_lot::Mutex::new(conn)),
+            source,
+            notifier,
+            idle,
+            clients,
+            status: Arc::default(),
+        }
     }
 
     /// Run until `shutdown` resolves. Loops: tracker every 2 s; sync per
@@ -91,8 +101,9 @@ impl<S: WindowSource, N: Notifier, I: IdleSource> WorkerRuntime<S, N, I> {
                     }
                     // Continuous-use prompts: the parent's reminder schedule,
                     // when set, replaces the default stretch-break prompt.
+                    let reminder_min = master_cfg.and_then(|c| c.reminder_min).filter(|&m| m > 0);
                     if let Some(start) = streak.tick(now, in_session) {
-                        match master_cfg.and_then(|c| c.reminder_min).filter(|&m| m > 0) {
+                        match reminder_min {
                             Some(interval) => {
                                 if let Some(e) = reminders.check(now, start, interval, &mut self.notifier) {
                                     let alert = ReminderAlert {
@@ -111,6 +122,7 @@ impl<S: WindowSource, N: Notifier, I: IdleSource> WorkerRuntime<S, N, I> {
                             None => breaks.check(now, start, &mut self.notifier),
                         }
                     }
+                    *self.status.lock() = SessionStatus::current(&streak, &breaks, &reminders, reminder_min);
 
                     // Sync cycles (BR7: per-master independence).
                     if now - last_sync_attempt >= self.config.sync_interval_s as i64 || masters.iter().any(|m| m.backoff.due(now) && m.approved) {

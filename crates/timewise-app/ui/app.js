@@ -61,8 +61,14 @@ function renderChart(id, labels, data, colors) {
 
 /* ---------- boot ---------- */
 
+function showNotifyWarning() {
+  for (const el of document.querySelectorAll(".notify-warning"))
+    el.classList.toggle("hidden", uiState.notifications_ok !== false);
+}
+
 async function boot() {
   uiState = await invoke("get_state");
+  showNotifyWarning();
   if (!uiState.role) {
     show("view-role");
   } else if (uiState.role === "worker") {
@@ -103,11 +109,74 @@ async function bootWorker() {
     show("view-child-status"); // the child's own screen
     refreshChildStatus();
     setInterval(refreshChildStatus, 30000);
+    refreshSession();
+    setInterval(refreshSession, 2000);
+    setInterval(renderSession, 1000);
   }
+}
+
+/* ---------- child: current session countdown ---------- */
+
+let session = null;
+
+async function refreshSession() {
+  try {
+    session = await invoke("get_session_status");
+  } catch (e) {
+    session = null;
+  }
+  renderSession();
+}
+
+function clock(s) {
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const mm = String(m).padStart(2, "0"), ss = String(sec).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${m}:${ss}`;
+}
+
+function renderSession() {
+  const label = $("#cs-session-label"), left = $("#cs-session-left");
+  const bar = $("#cs-session-bar"), detail = $("#cs-session-detail");
+  if (!session || !session.started_at) {
+    label.textContent = "No session running";
+    left.textContent = "–";
+    bar.style.width = "0%";
+    detail.textContent = "Your session starts when you use an app.";
+    return;
+  }
+  const now = Date.now() / 1000;
+  const on = `On for ${fmt(now - session.started_at)}`;
+  const sent = session.reminders_sent;
+  if (session.break_due_at === null) {
+    // Every prompt for this session has been shown.
+    label.textContent = "Break time!";
+    left.textContent = "0:00";
+    bar.style.width = "100%";
+    bar.style.background = "var(--bad)";
+    detail.textContent = session.parent_reminders
+      ? `${on} · your parent has been told you kept going`
+      : `${on} · stand up, stretch, rest your eyes`;
+    return;
+  }
+  const remaining = session.break_due_at - now;
+  const total = session.break_due_at - session.started_at;
+  if (sent === 0) {
+    label.textContent = session.parent_reminders ? "Time left before your break" : "Time left before a stretch break";
+    bar.style.width = Math.min(100, ((now - session.started_at) * 100) / total) + "%";
+    bar.style.background = remaining <= 300 ? "var(--warn)" : "var(--good)";
+  } else {
+    label.textContent = `Break time! Reminder ${sent + 1} of 3 in`;
+    bar.style.width = "100%";
+    bar.style.background = "var(--bad)";
+  }
+  left.textContent = remaining > 0 ? clock(remaining) : "0:00";
+  detail.textContent = sent === 0 ? on : `${on} · a 5-minute break starts a new session`;
 }
 
 async function refreshChildStatus() {
   uiState = await invoke("get_state");
+  showNotifyWarning();
   // Local buffer: per-app usage works even when the master is unreachable.
   try {
     const mine = await invoke("get_my_usage");
@@ -178,6 +247,8 @@ async function api(path, opts) {
 }
 
 async function refreshAll() {
+  uiState = await invoke("get_state");
+  showNotifyWarning();
   summary = await api("/dashboard/summary");
   children = await api("/children");
   alerts = await api("/dashboard/alerts");
@@ -291,6 +362,10 @@ async function renderChildDetail() {
 /* ---------- settings ---------- */
 
 let allApps = [];
+// Child whose saved goal/reminder values are in the inputs. The 15 s refresh
+// must not overwrite what the parent is typing, so inputs are only (re)filled
+// when the selected child changes or the Settings view is opened.
+let goalInputsChild = null;
 
 async function renderSettings() {
   uiState = await invoke("get_state");
@@ -298,10 +373,13 @@ async function renderSettings() {
 
   const id = $("#goal-child").value;
   if (id) {
-    const d = await api(`/dashboard/child/${id}`);
-    $("#goal-daily").value = d.goal.daily_min ?? "";
-    $("#goal-weekly").value = d.goal.weekly_min ?? "";
-    $("#reminder-min").value = d.reminder_min ?? "";
+    if (id !== goalInputsChild) {
+      const d = await api(`/dashboard/child/${id}`);
+      $("#goal-daily").value = d.goal.daily_min ?? "";
+      $("#goal-weekly").value = d.goal.weekly_min ?? "";
+      $("#reminder-min").value = d.reminder_min ?? "";
+      goalInputsChild = id;
+    }
     allApps = await api(`/dashboard/apps/${id}`);
   }
 
@@ -358,29 +436,27 @@ $("#track-self").addEventListener("change", async (e) => {
 
 $("#btn-save-goal").addEventListener("click", async () => {
   const id = $("#goal-child").value;
-  const body = {
-    daily_min: $("#goal-daily").value ? Number($("#goal-daily").value) : null,
-    weekly_min: $("#goal-weekly").value ? Number($("#goal-weekly").value) : null,
-  };
-  await api(`/children/${id}/goal`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  $("#goal-status").textContent = "Saved ✓";
-  setTimeout(() => ($("#goal-status").textContent = ""), 2000);
-});
-
-$("#btn-save-reminder").addEventListener("click", async () => {
-  const id = $("#goal-child").value;
-  const v = Number($("#reminder-min").value);
-  const body = { interval_min: v > 0 ? Math.round(v) : null };
-  await api(`/children/${id}/reminder`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  $("#reminder-status").textContent = body.interval_min ? "Saved ✓" : "Reminders off";
-  setTimeout(() => ($("#reminder-status").textContent = ""), 2000);
+  if (!id) return;
+  const minutes = (sel) => (Number($(sel).value) > 0 ? Math.round(Number($(sel).value)) : null);
+  const json = (body) => ({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  try {
+    await api(`/children/${id}/goal`, json({ daily_min: minutes("#goal-daily"), weekly_min: minutes("#goal-weekly") }));
+    await api(`/children/${id}/reminder`, json({ interval_min: minutes("#reminder-min") }));
+    $("#goal-status").textContent = "Saved ✓";
+  } catch (e) {
+    $("#goal-status").innerHTML = `<span class="error">Not saved: ${e.message}</span>`;
+  }
+  setTimeout(() => ($("#goal-status").textContent = ""), 3000);
 });
 
 document.querySelectorAll("nav button").forEach((b) =>
   b.addEventListener("click", () => {
     show("view-" + b.dataset.view);
     if (b.dataset.view === "child") renderChildDetail();
-    if (b.dataset.view === "settings") renderSettings();
+    if (b.dataset.view === "settings") {
+      goalInputsChild = null; // reload the saved values on entry
+      renderSettings();
+    }
   })
 );
 $("#child-select").addEventListener("change", renderChildDetail);
