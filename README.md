@@ -114,7 +114,7 @@ TIMEWISE_HOME=/tmp/tw-worker ./target/debug/timewise-app   # pick Worker
 
 ## Tech
 
-Rust · Tauri 2 · axum · rusqlite (SQLite) · reqwest · mdns-sd · Chart.js (vendored, no CDN). Workspace: `crates/timewise-core` (models, categorizer, stores) + `crates/timewise-app` (worker runtime, master server, Tauri shell, dashboard UI). CI builds and tests on macOS, Windows and Linux (Ubuntu 22.04, so packages run on any distro with glibc 2.35+).
+Rust · Tauri 2 · axum · rusqlite (SQLite) · reqwest · mdns-sd · Chart.js (vendored, no CDN). Workspace: `crates/timewise-core` (models, categorizer, stores) + `crates/timewise-app` (worker runtime, master server, Tauri shell, dashboard UI). CI builds and tests on Windows 10/11 (Server 2022/2025 runners), macOS 15 Sequoia and 26 Tahoe (Intel + Apple silicon), Ubuntu 22.04/24.04/26.04, Debian 12/13 and Fedora 44/45. Release installers are built on the oldest of each (Windows Server 2022, macOS 15 universal, Ubuntu 22.04, so Linux packages run on any distro with glibc 2.35+); native Debian `.deb` and Fedora `.rpm` packages are attached to each CI run as artifacts.
 
 ## Design principles
 

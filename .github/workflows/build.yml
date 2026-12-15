@@ -6,53 +6,123 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a main build midway through uploading release assets.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        # Linux: build on the oldest supported Ubuntu so the binaries' glibc
-        # requirement is satisfied by most current distros.
-        os: [windows-latest, macos-latest, ubuntu-22.04]
+        include:
+          # GitHub has no Windows 10/11 desktop runners: Windows Server 2022
+          # shares Windows 10 21H2's base, Server 2025 Windows 11 24H2's.
+          - { name: Windows 10 (Server 2022), os: windows-2022 }
+          - { name: Windows 11 (Server 2025), os: windows-2025 }
+          - { name: macOS 15 Sequoia (Apple silicon), os: macos-15 }
+          - { name: macOS 15 Sequoia (Intel), os: macos-15-intel }
+          - { name: macOS 26 Tahoe (Apple silicon), os: macos-26 }
+          - { name: macOS 26 Tahoe (Intel), os: macos-26-intel }
+          - { name: Ubuntu 22.04, os: ubuntu-22.04 }
+          - { name: Ubuntu 24.04, os: ubuntu-24.04 }
+          - { name: Ubuntu 26.04, os: ubuntu-26.04 }
+          - { name: Debian 12, os: ubuntu-24.04, container: "debian:12" }
+          - { name: Debian 13, os: ubuntu-24.04, container: "debian:13" }
+          - { name: Fedora 44, os: ubuntu-24.04, container: "fedora:44" }
+          - { name: Fedora 45, os: ubuntu-24.04, container: "fedora:45" }
     runs-on: ${{ matrix.os }}
+    # Empty for non-container rows: the job then runs on the runner itself.
+    container: ${{ matrix.container }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: install Linux build dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+        run: sh .github/scripts/install-linux-deps.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            .
-            target
+          key: ${{ matrix.container || matrix.os }}
       - run: cargo test --workspace
       - run: cargo build -p timewise-app
 
-  bundle:
-    name: bundle (${{ matrix.os }})
+  # Distro-native packages, built on the distro itself (workflow artifacts).
+  linux-packages:
+    name: package (${{ matrix.name }})
     needs: test
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
+        include:
+          - { name: Debian 12, slug: debian12, container: "debian:12", bundle: deb }
+          - { name: Debian 13, slug: debian13, container: "debian:13", bundle: deb }
+          - { name: Fedora 44, slug: fedora44, container: "fedora:44", bundle: rpm }
+          - { name: Fedora 45, slug: fedora45, container: "fedora:45", bundle: rpm }
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.container }}
     steps:
-      - uses: actions/checkout@v4
-      - name: install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: actions/checkout@v7
+      - name: install build dependencies
+        run: sh .github/scripts/install-linux-deps.sh nodejs npm
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: tauri-apps/tauri-action@v0
+        with:
+          key: package-${{ matrix.slug }}
+      - name: build ${{ matrix.bundle }}
+        working-directory: crates/timewise-app
+        run: npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundle }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: timewise-${{ matrix.slug }}-${{ matrix.bundle }}
+          path: target/release/bundle/${{ matrix.bundle }}/*.${{ matrix.bundle }}
+          if-no-files-found: error
+
+  # Release installers. Built on the oldest supported OS of each family so one
+  # artifact covers every newer version: the Windows installers run on
+  # Windows 10 and 11, the universal macOS app on Intel and Apple silicon, and
+  # the Ubuntu 22.04 deb/rpm/AppImage on any distro with glibc 2.35+.
+  bundle:
+    name: bundle (${{ matrix.name }})
+    needs: test
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x64, os: windows-2022 }
+          - name: macOS universal
+            os: macos-15
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            args: --target universal-apple-darwin
+          - { name: Linux x64, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sh .github/scripts/install-linux-deps.sh
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bundle-${{ matrix.os }}
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: crates/timewise-app
-          tagName: timewise-v__VERSION__
+          tauriScript: npx --yes @tauri-apps/cli@2
+          args: ${{ matrix.args }}
+          # Builds of main update the draft release; PRs and branches only build.
+          tagName: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'timewise-v__VERSION__' || '' }}
           releaseName: "TimeWise v__VERSION__"
           releaseDraft: true
           prerelease: true
+          uploadWorkflowArtifacts: true
