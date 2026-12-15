@@ -121,6 +121,11 @@ impl Tracker {
         self.current.as_ref().map(|c| (now - c.start_ts).max(0)).unwrap_or(0)
     }
 
+    /// App of the currently open session, if any.
+    pub fn current_app(&self) -> Option<&str> {
+        self.current.as_ref().map(|c| c.app_name.as_str())
+    }
+
     /// Close any open session (e.g. on shutdown).
     pub fn close_current(&mut self, conn: &Connection, now: i64) -> rusqlite::Result<Option<SessionRecord>> {
         let Some(open) = self.current.take() else { return Ok(None) };

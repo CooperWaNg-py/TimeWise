@@ -177,6 +177,39 @@ pub struct ConfigResponse {
     /// Child's points balance (iteration 2; default for older masters).
     #[serde(default)]
     pub points_balance: i64,
+    /// Parent-set break reminder interval in minutes of continuous use;
+    /// None = only the default stretch-break prompt.
+    #[serde(default)]
+    pub reminder_min: Option<u32>,
+}
+
+/// Raised by a worker when the child kept going through all three break
+/// reminders. `id` is a client UUID: uploads are idempotent like sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReminderAlert {
+    pub id: String,
+    pub ts: i64,
+    /// App in focus when the final reminder fired.
+    pub app_name: String,
+    /// Length of the continuous-use streak at that moment.
+    pub continuous_s: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertUpload {
+    pub alerts: Vec<ReminderAlert>,
+}
+
+/// Dashboard view of an undismissed alert.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertInfo {
+    pub id: String,
+    pub child_id: Option<String>,
+    pub child_name: Option<String>,
+    pub hostname: String,
+    pub app_name: String,
+    pub ts: i64,
+    pub continuous_s: i64,
 }
 
 /// A named child; one or more workers (computers / OS accounts) merge into it.

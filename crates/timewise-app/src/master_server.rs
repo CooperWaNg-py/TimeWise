@@ -19,12 +19,16 @@ use tower_http::cors::CorsLayer;
 
 pub const ONLINE_THRESHOLD_S: i64 = 90;
 
+/// Shows `(title, body)` to the parent on this computer (OS notification).
+pub type ParentNotify = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub tz_offset_s: i32,
     pub break_prompt_after_min: u64,
     pub online_threshold_s: i64,
+    pub notify_parent: Option<ParentNotify>,
 }
 
 impl AppState {
@@ -34,7 +38,13 @@ impl AppState {
             tz_offset_s,
             break_prompt_after_min,
             online_threshold_s: ONLINE_THRESHOLD_S,
+            notify_parent: None,
         }
+    }
+
+    pub fn with_parent_notifier(mut self, notify: ParentNotify) -> Self {
+        self.notify_parent = Some(notify);
+        self
     }
 }
 
@@ -47,17 +57,21 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/register", axum::routing::post(register))
         .route("/api/v1/register/status", axum::routing::get(register_status))
         .route("/api/v1/sessions/batch", axum::routing::post(post_batch))
+        .route("/api/v1/alerts/batch", axum::routing::post(post_alerts))
         .route("/api/v1/heartbeat", axum::routing::post(heartbeat))
         .route("/api/v1/config", axum::routing::get(get_config))
         .route("/api/v1/dashboard/summary", axum::routing::get(dashboard_summary))
         .route("/api/v1/dashboard/child/{id}", axum::routing::get(dashboard_child))
         .route("/api/v1/dashboard/uncategorized/{id}", axum::routing::get(dashboard_uncategorized))
         .route("/api/v1/dashboard/apps/{id}", axum::routing::get(dashboard_apps))
+        .route("/api/v1/dashboard/alerts", axum::routing::get(dashboard_alerts))
+        .route("/api/v1/alerts/{id}/dismiss", axum::routing::post(dismiss_alert))
         .route("/api/v1/workers", axum::routing::get(list_all_workers))
         .route("/api/v1/workers/{id}/approve", axum::routing::post(approve_worker))
         .route("/api/v1/workers/{id}/assign", axum::routing::post(assign_worker))
         .route("/api/v1/children", axum::routing::get(list_all_children))
         .route("/api/v1/children/{id}/goal", axum::routing::post(set_child_goal))
+        .route("/api/v1/children/{id}/reminder", axum::routing::post(set_child_reminder))
         .route("/api/v1/categories/override", axum::routing::post(set_category_override))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -144,6 +158,36 @@ async fn post_batch(
     Ok(Json(BatchAccepted { accepted }))
 }
 
+/// The child kept going through all break reminders: record it for the
+/// dashboard and notify the parent once per alert (retries are idempotent).
+async fn post_alerts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(upload): Json<AlertUpload>,
+) -> Result<StatusCode, StatusCode> {
+    let w = authenticate(&state, &headers)?;
+    require_approved(&w)?;
+    let fresh = {
+        let db = state.db.lock();
+        store::insert_alerts(&db, &w.worker_id, &upload.alerts).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    };
+    if let Some(notify) = state.notify_parent.as_ref().filter(|_| !fresh.is_empty()) {
+        let child = status_of(&state, &w).child_name.unwrap_or_else(|| w.hostname.clone());
+        for a in &fresh {
+            notify(
+                &format!("{child} kept going after 3 break reminders"),
+                &format!(
+                    "Still using {} on {} after {} minutes in a row.",
+                    a.app_name,
+                    w.hostname,
+                    a.continuous_s / 60
+                ),
+            );
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn heartbeat(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -171,6 +215,8 @@ async fn get_config(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let points_balance =
         store::points_balance(&db, &child_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let reminder_min =
+        store::get_reminder(&db, &child_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(ConfigResponse {
         rules: vec![], // worker carries the bundled rule set; master pushes overrides only (v1)
         overrides,
@@ -179,6 +225,7 @@ async fn get_config(
         usage,
         break_prompt_after_min: state.break_prompt_after_min as u32,
         points_balance,
+        reminder_min,
     }))
 }
 
@@ -209,6 +256,7 @@ struct ChildDetail {
     breakdown: Vec<AppBreakdown>,
     tod: TodDistribution,
     goal: GoalConfig,
+    reminder_min: Option<u32>,
     usage: UsageTotals,
     points_balance: i64,
     points_history: Vec<PointsEntry>,
@@ -228,6 +276,7 @@ async fn dashboard_child(
         breakdown: store::app_breakdown(&db, &id, from, to).map_err(err)?,
         tod: store::tod_distribution(&db, &id, from, to, state.tz_offset_s).map_err(err)?,
         goal: store::get_goal(&db, &id).map_err(err)?,
+        reminder_min: store::get_reminder(&db, &id).map_err(err)?,
         usage: store::usage_totals(&db, &id, now, state.tz_offset_s).map_err(err)?,
         points_balance: store::points_balance(&db, &id).map_err(err)?,
         points_history: store::points_history(&db, &id).map_err(err)?,
@@ -247,6 +296,20 @@ async fn dashboard_uncategorized(
     let db = state.db.lock();
     let apps = store::uncategorized_apps(&db, &id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(apps.into_iter().map(|(app_name, total_s)| UncategorizedApp { app_name, total_s }).collect()))
+}
+
+async fn dashboard_alerts(State(state): State<AppState>) -> Result<Json<Vec<AlertInfo>>, StatusCode> {
+    let db = state.db.lock();
+    store::open_alerts(&db).map(Json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn dismiss_alert(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    let db = state.db.lock();
+    let n = store::dismiss_alert(&db, &id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if n == 0 { Err(StatusCode::NOT_FOUND) } else { Ok(StatusCode::NO_CONTENT) }
 }
 
 async fn dashboard_apps(
@@ -312,6 +375,22 @@ async fn set_child_goal(
     let db = state.db.lock();
     store::set_goal(&db, &id, body.daily_min, body.weekly_min)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct ReminderBody {
+    /// Minutes of continuous use before the first reminder; null/0 = off.
+    interval_min: Option<u32>,
+}
+
+async fn set_child_reminder(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ReminderBody>,
+) -> Result<StatusCode, StatusCode> {
+    let db = state.db.lock();
+    store::set_reminder(&db, &id, body.interval_min).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -460,6 +539,61 @@ mod tests {
         assert!(body_json(resp).await["server_time"].as_i64().unwrap() > 0);
         let resp = app.clone().oneshot(json_req("GET", "/api/v1/dashboard/summary", None)).await.unwrap();
         assert_eq!(body_json(resp).await["children"][0]["online"], true);
+    }
+
+    #[tokio::test]
+    async fn reminder_reaches_config_and_alert_notifies_parent_once() {
+        let notified: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let sink = notified.clone();
+        let state = test_state().with_parent_notifier(Arc::new(move |t: &str, b: &str| {
+            sink.lock().push((t.to_owned(), b.to_owned()));
+        }));
+        let app = router(state);
+        app.clone().oneshot(json_req("POST", "/api/v1/register", Some(register_body("w1")))).await.unwrap();
+        app.clone().oneshot(json_req("POST", "/api/v1/workers/w1/approve", Some(r#"{"child_name":"Ada"}"#.into()))).await.unwrap();
+        let children = body_json(app.clone().oneshot(json_req("GET", "/api/v1/children", None)).await.unwrap()).await;
+        let child_id = children[0]["id"].as_str().unwrap().to_string();
+
+        let resp = app.clone().oneshot(json_req("POST", &format!("/api/v1/children/{child_id}/reminder"), Some(r#"{"interval_min":30}"#.into()))).await.unwrap();
+        assert_eq!(resp.status(), SC::NO_CONTENT);
+        let cfg = body_json(app.clone().oneshot(authed(json_req("GET", "/api/v1/config", None), "w1", "tok-1")).await.unwrap()).await;
+        assert_eq!(cfg["reminder_min"], 30);
+
+        let upload = serde_json::to_string(&AlertUpload {
+            alerts: vec![ReminderAlert { id: "a1".into(), ts: 100, app_name: "Roblox".into(), continuous_s: 45 * 60 }],
+        })
+        .unwrap();
+        for _ in 0..2 { // retried upload
+            let resp = app.clone().oneshot(authed(json_req("POST", "/api/v1/alerts/batch", Some(upload.clone())), "w1", "tok-1")).await.unwrap();
+            assert_eq!(resp.status(), SC::NO_CONTENT);
+        }
+        {
+            let n = notified.lock();
+            assert_eq!(n.len(), 1);
+            assert_eq!(n[0].0, "Ada kept going after 3 break reminders");
+            assert_eq!(n[0].1, "Still using Roblox on kid-pc after 45 minutes in a row.");
+        }
+
+        let alerts = body_json(app.clone().oneshot(json_req("GET", "/api/v1/dashboard/alerts", None)).await.unwrap()).await;
+        assert_eq!(alerts[0]["child_name"], "Ada");
+        let resp = app.clone().oneshot(json_req("POST", "/api/v1/alerts/a1/dismiss", None)).await.unwrap();
+        assert_eq!(resp.status(), SC::NO_CONTENT);
+        let alerts = body_json(app.clone().oneshot(json_req("GET", "/api/v1/dashboard/alerts", None)).await.unwrap()).await;
+        assert_eq!(alerts.as_array().unwrap().len(), 0);
+
+        // Clearing the reminder.
+        app.clone().oneshot(json_req("POST", &format!("/api/v1/children/{child_id}/reminder"), Some(r#"{"interval_min":null}"#.into()))).await.unwrap();
+        let cfg = body_json(app.clone().oneshot(authed(json_req("GET", "/api/v1/config", None), "w1", "tok-1")).await.unwrap()).await;
+        assert!(cfg["reminder_min"].is_null());
+    }
+
+    #[tokio::test]
+    async fn alerts_from_unapproved_worker_rejected() {
+        let app = router(test_state());
+        app.clone().oneshot(json_req("POST", "/api/v1/register", Some(register_body("w1")))).await.unwrap();
+        let upload = serde_json::to_string(&AlertUpload { alerts: vec![] }).unwrap();
+        let resp = app.clone().oneshot(authed(json_req("POST", "/api/v1/alerts/batch", Some(upload)), "w1", "tok-1")).await.unwrap();
+        assert_eq!(resp.status(), SC::FORBIDDEN);
     }
 
     #[tokio::test]

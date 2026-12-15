@@ -33,6 +33,7 @@ Child's Mac/PC/Linux              Parent's Mac
 - **Child status screen** — kids see their own day, goal progress, and points
 - **Goals & points** — daily/weekly goals per child; points awarded only for completed days/weeks with actual usage
 - **Gentle nudges** — positively-framed, non-blocking notifications at 90/100/110% of goal, plus stretch-break prompts after 40 min of continuous use
+- **Break reminders** — parents set "remind after N minutes" per child; the child is reminded at N, N+10 and N+15 minutes of continuous use, and if they keep going the parent's computer gets a notification (also listed on the dashboard). A 5-minute break resets the count
 - **Multi-device identity merge** — one child, several computers or usernames: merge devices into one child and time/goals/points combine
 - **Multiple parents** — workers can report to more than one master
 - **Home-network only** — mDNS auto-discovery, offline buffering with exponential-backoff resync, no data ever leaves the LAN

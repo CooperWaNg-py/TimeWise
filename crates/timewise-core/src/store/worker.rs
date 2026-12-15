@@ -1,6 +1,6 @@
 //! Worker-side store: local session buffer + per-master sync state (BR2).
 
-use crate::model::{AppBreakdown, Category, SessionRecord};
+use crate::model::{AppBreakdown, Category, ReminderAlert, SessionRecord};
 use rusqlite::{params, Connection, Result};
 
 pub const SCHEMA: &str = "
@@ -18,6 +18,17 @@ CREATE TABLE IF NOT EXISTS sync_state (
   session_id TEXT NOT NULL,
   uploaded_at INTEGER NOT NULL,
   PRIMARY KEY (master_url, session_id)
+);
+CREATE TABLE IF NOT EXISTS alerts (
+  id TEXT PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  app_name TEXT NOT NULL,
+  continuous_s INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS alert_sync (
+  master_url TEXT NOT NULL,
+  alert_id TEXT NOT NULL,
+  PRIMARY KEY (master_url, alert_id)
 );
 ";
 
@@ -84,6 +95,41 @@ pub fn mark_synced(conn: &Connection, master_url: &str, ids: &[String], now: i64
     )?;
     for id in ids {
         stmt.execute(params![master_url, id, now])?;
+    }
+    Ok(())
+}
+
+/// Buffer an alert until every master has received it (same per-master
+/// delivery model as sessions, BR2).
+pub fn alert_insert(conn: &Connection, a: &ReminderAlert) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO alerts (id, ts, app_name, continuous_s) VALUES (?1, ?2, ?3, ?4)",
+        params![a.id, a.ts, a.app_name, a.continuous_s],
+    )?;
+    Ok(())
+}
+
+pub fn unsynced_alerts_for(conn: &Connection, master_url: &str) -> Result<Vec<ReminderAlert>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.ts, a.app_name, a.continuous_s FROM alerts a
+         WHERE NOT EXISTS (
+           SELECT 1 FROM alert_sync st WHERE st.master_url = ?1 AND st.alert_id = a.id
+         )
+         ORDER BY a.ts",
+    )?;
+    let rows = stmt
+        .query_map(params![master_url], |r| {
+            Ok(ReminderAlert { id: r.get(0)?, ts: r.get(1)?, app_name: r.get(2)?, continuous_s: r.get(3)? })
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn mark_alerts_synced(conn: &Connection, master_url: &str, ids: &[String]) -> Result<()> {
+    let mut stmt =
+        conn.prepare("INSERT OR IGNORE INTO alert_sync (master_url, alert_id) VALUES (?1, ?2)")?;
+    for id in ids {
+        stmt.execute(params![master_url, id])?;
     }
     Ok(())
 }
@@ -209,6 +255,18 @@ mod tests {
         let clamped = buffer_breakdown(&conn, 300, 500).unwrap();
         let total: i64 = clamped.iter().map(|r| r.0.duration_s).sum();
         assert_eq!(total, 100);
+    }
+
+    #[test]
+    fn alerts_deliver_per_master() {
+        let conn = setup();
+        let alert = ReminderAlert { id: "a1".into(), ts: 100, app_name: "Roblox".into(), continuous_s: 3300 };
+        alert_insert(&conn, &alert).unwrap();
+        alert_insert(&conn, &alert).unwrap(); // idempotent
+        assert_eq!(unsynced_alerts_for(&conn, "m1").unwrap(), vec![alert.clone()]);
+        mark_alerts_synced(&conn, "m1", &["a1".into()]).unwrap();
+        assert!(unsynced_alerts_for(&conn, "m1").unwrap().is_empty());
+        assert_eq!(unsynced_alerts_for(&conn, "m2").unwrap(), vec![alert]);
     }
 
     #[test]

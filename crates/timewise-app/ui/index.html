@@ -104,6 +104,10 @@
 
   <!-- Master dashboard: overview (US-05, US-06) -->
   <section id="view-overview" class="hidden">
+    <div id="alerts-card" class="card hidden">
+      <h2>🔔 Kept going after reminders</h2>
+      <div id="alerts-list"></div>
+    </div>
     <div id="pending-card" class="card hidden">
       <h2>⏳ Pending approvals</h2>
       <datalist id="children-names"></datalist>
@@ -139,6 +143,13 @@
         <button class="btn primary" id="btn-save-goal">Save goal</button>
         <span id="goal-status" class="muted"></span>
       </div>
+      <h3>Break reminders</h3>
+      <div class="row">
+        <label>Remind after (min) <input id="reminder-min" type="number" min="1" style="width:90px" placeholder="off"></label>
+        <button class="btn primary" id="btn-save-reminder">Save reminder</button>
+        <span id="reminder-status" class="muted"></span>
+      </div>
+      <p class="muted">After this many minutes of continuous use the child gets a reminder, another 10 minutes later and a last one 5 minutes after that. If they keep going, you get notified here. A 5-minute break starts the count over. Leave empty for the default stretch-break prompt.</p>
     </div>
     <div class="card">
       <h2>Devices &amp; children</h2>

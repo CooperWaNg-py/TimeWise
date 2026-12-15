@@ -57,6 +57,18 @@ CREATE TABLE IF NOT EXISTS category_overrides (
   app_name TEXT PRIMARY KEY,
   category TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reminders (
+  child_id TEXT PRIMARY KEY REFERENCES children(id),
+  interval_min INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS alerts (
+  id TEXT PRIMARY KEY,
+  worker_id TEXT NOT NULL REFERENCES workers(worker_id),
+  ts INTEGER NOT NULL,
+  app_name TEXT NOT NULL,
+  continuous_s INTEGER NOT NULL,
+  dismissed INTEGER NOT NULL DEFAULT 0
+);
 ";
 
 pub fn open(path: &std::path::Path) -> Result<Connection> {
@@ -365,6 +377,76 @@ pub fn points_history(conn: &Connection, child_id: &str) -> Result<Vec<PointsEnt
         })?
         .collect::<Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+// ---- Break reminders & alerts (per child) ----
+
+/// None or 0 clears the reminder.
+pub fn set_reminder(conn: &Connection, child_id: &str, interval_min: Option<u32>) -> Result<()> {
+    match interval_min.filter(|&m| m > 0) {
+        Some(m) => conn.execute(
+            "INSERT INTO reminders (child_id, interval_min) VALUES (?1, ?2)
+             ON CONFLICT(child_id) DO UPDATE SET interval_min = excluded.interval_min",
+            params![child_id, m],
+        )?,
+        None => conn.execute("DELETE FROM reminders WHERE child_id = ?1", params![child_id])?,
+    };
+    Ok(())
+}
+
+pub fn get_reminder(conn: &Connection, child_id: &str) -> Result<Option<u32>> {
+    conn.query_row(
+        "SELECT interval_min FROM reminders WHERE child_id = ?1",
+        params![child_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Idempotent by alert id. Returns only the alerts that were new, so the
+/// parent is notified once per alert even when uploads are retried.
+pub fn insert_alerts(conn: &Connection, worker_id: &str, alerts: &[ReminderAlert]) -> Result<Vec<ReminderAlert>> {
+    let mut stmt = conn.prepare(
+        "INSERT OR IGNORE INTO alerts (id, worker_id, ts, app_name, continuous_s)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut fresh = Vec::new();
+    for a in alerts {
+        if stmt.execute(params![a.id, worker_id, a.ts, a.app_name, a.continuous_s])? > 0 {
+            fresh.push(a.clone());
+        }
+    }
+    Ok(fresh)
+}
+
+/// Undismissed alerts, newest first.
+pub fn open_alerts(conn: &Connection) -> Result<Vec<AlertInfo>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id, w.child_id, c.name, w.hostname, a.app_name, a.ts, a.continuous_s
+         FROM alerts a
+         JOIN workers w ON a.worker_id = w.worker_id
+         LEFT JOIN children c ON c.id = w.child_id
+         WHERE a.dismissed = 0
+         ORDER BY a.ts DESC LIMIT 50",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(AlertInfo {
+                id: r.get(0)?,
+                child_id: r.get(1)?,
+                child_name: r.get(2)?,
+                hostname: r.get(3)?,
+                app_name: r.get(4)?,
+                ts: r.get(5)?,
+                continuous_s: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn dismiss_alert(conn: &Connection, id: &str) -> Result<usize> {
+    conn.execute("UPDATE alerts SET dismissed = 1 WHERE id = ?1", params![id])
 }
 
 // ---- Category overrides ----
@@ -808,6 +890,29 @@ mod tests {
         let bd = app_breakdown(&conn, &child, 0, 1000).unwrap();
         assert_eq!(bd.iter().find(|b| b.app_name == "MysteryApp").unwrap().category, Category::Productivity);
         assert_eq!(bd.iter().find(|b| b.app_name == "Roblox").unwrap().category, Category::Games);
+    }
+
+    #[test]
+    fn reminder_set_clear_and_alerts_lifecycle() {
+        let conn = setup();
+        register(&conn, "w1");
+        let child = approve_named(&conn, "w1", "Ada");
+        assert_eq!(get_reminder(&conn, &child).unwrap(), None);
+        set_reminder(&conn, &child, Some(45)).unwrap();
+        set_reminder(&conn, &child, Some(30)).unwrap();
+        assert_eq!(get_reminder(&conn, &child).unwrap(), Some(30));
+        set_reminder(&conn, &child, Some(0)).unwrap();
+        assert_eq!(get_reminder(&conn, &child).unwrap(), None);
+
+        let alert = ReminderAlert { id: "a1".into(), ts: 500, app_name: "Roblox".into(), continuous_s: 2700 };
+        assert_eq!(insert_alerts(&conn, "w1", &[alert.clone()]).unwrap().len(), 1);
+        assert!(insert_alerts(&conn, "w1", &[alert]).unwrap().is_empty()); // retry: not new
+        let open = open_alerts(&conn).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].child_name.as_deref(), Some("Ada"));
+        assert_eq!(open[0].hostname, "host-w1");
+        assert_eq!(dismiss_alert(&conn, "a1").unwrap(), 1);
+        assert!(open_alerts(&conn).unwrap().is_empty());
     }
 
     #[test]

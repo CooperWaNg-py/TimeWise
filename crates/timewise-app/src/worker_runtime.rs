@@ -6,12 +6,13 @@
 
 use crate::config::{Config, MasterRegistration};
 use crate::idle::{gated_window, IdleSource, SystemIdle};
-use crate::notify::{BreakPrompt, Notifier, WarningLadder};
+use crate::notify::{BreakPrompt, Notifier, ReminderLadder, Streak, WarningLadder};
 use crate::sync::{run_cycle_with_backoff, ApiClient, MasterSync, ReqwestClient};
 use crate::tracker::{Tracker, WindowSource};
 use rusqlite::Connection;
 use std::sync::Arc;
 use std::time::Duration;
+use timewise_core::model::ReminderAlert;
 use timewise_core::store::worker as store;
 use timewise_core::{timeutil, Categorizer};
 
@@ -56,7 +57,9 @@ impl<S: WindowSource, N: Notifier, I: IdleSource> WorkerRuntime<S, N, I> {
         let mut masters: Vec<MasterSync> =
             self.config.masters.iter().cloned().map(MasterSync::new).collect();
         let mut ladder = WarningLadder::new(timewise_core::model::Thresholds::default());
+        let mut streak = Streak::default();
         let mut breaks = BreakPrompt::new((self.config.break_prompt_after_min * 60) as i64);
+        let mut reminders = ReminderLadder::default();
 
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         let mut hb = tokio::time::interval(Duration::from_secs(self.config.heartbeat_interval_s));
@@ -81,13 +84,33 @@ impl<S: WindowSource, N: Notifier, I: IdleSource> WorkerRuntime<S, N, I> {
                     // Notification evaluation (BR9: live progress = last pulled
                     // master usage + in-progress session time).
                     let date = timeutil::local_date_string(now, local_tz_offset_s());
-                    if let Some(master) = masters.iter().find(|m| m.last_config.is_some()) {
-                        if let Some(cfg) = &master.last_config {
-                            let live_usage = cfg.usage.today_s + tracker.current_elapsed(now);
-                            ladder.evaluate(&date, live_usage, &cfg.goal, &mut self.notifier);
+                    let master_cfg = masters.iter().find_map(|m| m.last_config.as_ref());
+                    if let Some(cfg) = master_cfg {
+                        let live_usage = cfg.usage.today_s + tracker.current_elapsed(now);
+                        ladder.evaluate(&date, live_usage, &cfg.goal, &mut self.notifier);
+                    }
+                    // Continuous-use prompts: the parent's reminder schedule,
+                    // when set, replaces the default stretch-break prompt.
+                    if let Some(start) = streak.tick(now, in_session) {
+                        match master_cfg.and_then(|c| c.reminder_min).filter(|&m| m > 0) {
+                            Some(interval) => {
+                                if let Some(e) = reminders.check(now, start, interval, &mut self.notifier) {
+                                    let alert = ReminderAlert {
+                                        id: uuid::Uuid::new_v4().to_string(),
+                                        ts: now,
+                                        app_name: tracker.current_app().unwrap_or("Unknown").to_owned(),
+                                        continuous_s: e.continuous_s,
+                                    };
+                                    // Buffered: delivered on the next sync cycle,
+                                    // or once the master is reachable again.
+                                    if let Err(err) = store::alert_insert(&self.conn.lock(), &alert) {
+                                        eprintln!("[timewise] cannot buffer reminder alert: {err}");
+                                    }
+                                }
+                            }
+                            None => breaks.check(now, start, &mut self.notifier),
                         }
                     }
-                    breaks.tick(now, in_session, &mut self.notifier);
 
                     // Sync cycles (BR7: per-master independence).
                     if now - last_sync_attempt >= self.config.sync_interval_s as i64 || masters.iter().any(|m| m.backoff.due(now) && m.approved) {

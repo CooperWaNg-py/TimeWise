@@ -34,13 +34,17 @@ struct UiState {
     idle_threshold_s: u64,
 }
 
+fn show_notification(app: &AppHandle, title: &str, body: &str) {
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        eprintln!("[timewise] notification failed: {e}");
+    }
+}
+
 struct TauriNotifier(AppHandle);
 
 impl Notifier for TauriNotifier {
     fn notify(&mut self, title: &str, body: &str) {
-        if let Err(e) = self.0.notification().builder().title(title).body(body).show() {
-            eprintln!("[timewise] notification failed: {e}");
-        }
+        show_notification(&self.0, title, body);
     }
 }
 
@@ -50,6 +54,7 @@ fn local_tz_offset_s() -> i32 {
 
 fn start_master(app: &AppHandle, shared: &Shared, cfg: Config) {
     let dir = shared.dir.clone();
+    let handle = app.clone();
     enable_autostart();
     if cfg.track_self {
         start_self_worker(app, shared, &cfg);
@@ -62,7 +67,11 @@ fn start_master(app: &AppHandle, shared: &Shared, cfg: Config) {
                 return;
             }
         };
-        let state = AppState::new(conn, local_tz_offset_s(), cfg.break_prompt_after_min);
+        // Reminder escalations from children pop up on the parent's computer.
+        let state = AppState::new(conn, local_tz_offset_s(), cfg.break_prompt_after_min)
+            .with_parent_notifier(std::sync::Arc::new(move |title: &str, body: &str| {
+                show_notification(&handle, title, body)
+            }));
         let app = master_server::router(state.clone());
         let mdns = timewise_app::mdns_announcer::announce(cfg.port);
         if mdns.is_some() {

@@ -36,6 +36,7 @@ pub trait ApiClient: Send + Sync {
         token: &str,
         batch: &BatchUpload,
     ) -> Result<BatchAccepted, SyncError>;
+    async fn post_alerts(&self, worker_id: &str, token: &str, upload: &AlertUpload) -> Result<(), SyncError>;
     async fn heartbeat(&self, worker_id: &str, token: &str) -> Result<HeartbeatResponse, SyncError>;
 }
 
@@ -126,6 +127,22 @@ impl ApiClient for ReqwestClient {
         parse(resp).await
     }
 
+    async fn post_alerts(&self, worker_id: &str, token: &str, upload: &AlertUpload) -> Result<(), SyncError> {
+        let resp = self
+            .http
+            .post(self.url("/alerts/batch"))
+            .bearer_auth(token)
+            .header("x-worker-id", worker_id)
+            .json(upload)
+            .send()
+            .await
+            .map_err(|e| SyncError::Transport(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(SyncError::Http(resp.status().as_u16()));
+        }
+        Ok(())
+    }
+
     async fn heartbeat(&self, worker_id: &str, token: &str) -> Result<HeartbeatResponse, SyncError> {
         let resp = self
             .http
@@ -197,7 +214,7 @@ pub enum CycleOutcome {
 }
 
 /// One sync cycle against one master (application-design §7.3):
-/// status check -> config pull -> batch upload loop -> mark synced.
+/// status check -> config pull -> alert upload -> batch upload loop -> mark synced.
 /// BR8: nothing uploads before approval; buffered data then flows.
 /// The mutex guard is never held across an `.await` (Send futures).
 pub async fn run_cycle(
@@ -219,6 +236,22 @@ pub async fn run_cycle(
     }
 
     master.last_config = Some(client.get_config(worker_id, token).await?);
+
+    // Reminder alerts first: they are time-sensitive and few.
+    let alerts = {
+        let db = conn.lock();
+        store::unsynced_alerts_for(&db, &base)?
+    };
+    if !alerts.is_empty() {
+        let ids: Vec<String> = alerts.iter().map(|a| a.id.clone()).collect();
+        match client.post_alerts(worker_id, token, &AlertUpload { alerts }).await {
+            Ok(()) => store::mark_alerts_synced(&conn.lock(), &base, &ids)?,
+            // A master that predates alerts: keep them buffered for after its
+            // update instead of blocking session sync.
+            Err(SyncError::Http(404)) => {}
+            Err(e) => return Err(e),
+        }
+    }
 
     let mut uploaded = 0;
     loop {
@@ -270,6 +303,7 @@ mod tests {
         approved: bool,
         fail_config: bool,
         posted: Mutex<Vec<Vec<String>>>,
+        alerts_posted: Mutex<Vec<String>>,
         status_calls: AtomicUsize,
     }
 
@@ -279,6 +313,7 @@ mod tests {
                 approved,
                 fail_config: false,
                 posted: Mutex::new(Vec::new()),
+                alerts_posted: Mutex::new(Vec::new()),
                 status_calls: AtomicUsize::new(0),
             }
         }
@@ -315,11 +350,16 @@ mod tests {
                 usage: UsageTotals::default(),
                 break_prompt_after_min: 40,
                 points_balance: 0,
+                reminder_min: None,
             })
         }
         async fn post_batch(&self, _w: &str, _t: &str, batch: &BatchUpload) -> Result<BatchAccepted, SyncError> {
             self.posted.lock().push(batch.sessions.iter().map(|s| s.id.clone()).collect());
             Ok(BatchAccepted { accepted: batch.sessions.len() })
+        }
+        async fn post_alerts(&self, _w: &str, _t: &str, upload: &AlertUpload) -> Result<(), SyncError> {
+            self.alerts_posted.lock().extend(upload.alerts.iter().map(|a| a.id.clone()));
+            Ok(())
         }
         async fn heartbeat(&self, _w: &str, _t: &str) -> Result<HeartbeatResponse, SyncError> {
             Ok(HeartbeatResponse { server_time: 0 })
@@ -384,6 +424,24 @@ mod tests {
         let out = run_cycle(&conn, &client, &mut m, "w1", 1060).await.unwrap();
         assert_eq!(out, CycleOutcome::Synced { uploaded: 0 });
         assert_eq!(client.posted.lock().len(), before);
+    }
+
+    #[tokio::test]
+    async fn alerts_wait_for_approval_then_deliver_once() {
+        let conn = setup();
+        store::alert_insert(&conn.lock(), &ReminderAlert {
+            id: "a1".into(), ts: 900, app_name: "Roblox".into(), continuous_s: 2700,
+        })
+        .unwrap();
+        let pending = FakeClient::new(false);
+        let mut m = MasterSync::new(reg("http://m1"));
+        run_cycle(&conn, &pending, &mut m, "w1", 1000).await.unwrap();
+        assert!(pending.alerts_posted.lock().is_empty());
+
+        let client = FakeClient::new(true);
+        run_cycle(&conn, &client, &mut m, "w1", 1060).await.unwrap();
+        run_cycle(&conn, &client, &mut m, "w1", 1120).await.unwrap();
+        assert_eq!(*client.alerts_posted.lock(), vec!["a1".to_string()]);
     }
 
     #[tokio::test]

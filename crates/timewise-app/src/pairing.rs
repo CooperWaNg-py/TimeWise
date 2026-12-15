@@ -98,6 +98,9 @@ mod tests {
         async fn post_batch(&self, _w: &str, _t: &str, _b: &BatchUpload) -> Result<BatchAccepted, SyncError> {
             unreachable!()
         }
+        async fn post_alerts(&self, _w: &str, _t: &str, _u: &AlertUpload) -> Result<(), SyncError> {
+            unreachable!()
+        }
         async fn heartbeat(&self, _w: &str, _t: &str) -> Result<HeartbeatResponse, SyncError> {
             unreachable!()
         }

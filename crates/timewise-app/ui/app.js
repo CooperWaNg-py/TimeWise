@@ -17,6 +17,7 @@ const $ = (sel) => document.querySelector(sel);
 let uiState = null;
 let apiBase = null; // set when role === 'master'
 let summary = { children: [], pending: [] };
+let alerts = [];
 let children = [];
 let workers = [];
 let charts = {};
@@ -179,11 +180,30 @@ async function api(path, opts) {
 async function refreshAll() {
   summary = await api("/dashboard/summary");
   children = await api("/children");
+  alerts = await api("/dashboard/alerts");
+  renderAlerts();
   renderPending();
   renderOverview();
   fillChildSelects();
   if (currentView === "child") renderChildDetail();
   if (currentView === "settings") renderSettings();
+}
+
+function renderAlerts() {
+  $("#alerts-card").classList.toggle("hidden", alerts.length === 0);
+  $("#alerts-list").innerHTML = alerts
+    .map((a) => {
+      const when = new Date(a.ts * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+      return `<div class="row"><span><b>${a.child_name || a.hostname}</b> was still using ${a.app_name} on ${a.hostname}
+        after ${fmt(a.continuous_s)} in a row <span class="muted">· ${when}</span></span>
+        <button class="btn" onclick="dismissAlert('${a.id}')">Dismiss</button></div>`;
+    })
+    .join("");
+}
+
+async function dismissAlert(id) {
+  await api(`/alerts/${id}/dismiss`, { method: "POST" });
+  refreshAll();
 }
 
 function renderPending() {
@@ -281,6 +301,7 @@ async function renderSettings() {
     const d = await api(`/dashboard/child/${id}`);
     $("#goal-daily").value = d.goal.daily_min ?? "";
     $("#goal-weekly").value = d.goal.weekly_min ?? "";
+    $("#reminder-min").value = d.reminder_min ?? "";
     allApps = await api(`/dashboard/apps/${id}`);
   }
 
@@ -344,6 +365,15 @@ $("#btn-save-goal").addEventListener("click", async () => {
   await api(`/children/${id}/goal`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   $("#goal-status").textContent = "Saved ✓";
   setTimeout(() => ($("#goal-status").textContent = ""), 2000);
+});
+
+$("#btn-save-reminder").addEventListener("click", async () => {
+  const id = $("#goal-child").value;
+  const v = Number($("#reminder-min").value);
+  const body = { interval_min: v > 0 ? Math.round(v) : null };
+  await api(`/children/${id}/reminder`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  $("#reminder-status").textContent = body.interval_min ? "Saved ✓" : "Reminders off";
+  setTimeout(() => ($("#reminder-status").textContent = ""), 2000);
 });
 
 document.querySelectorAll("nav button").forEach((b) =>
